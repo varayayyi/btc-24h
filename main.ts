@@ -360,7 +360,7 @@ class BotEngine {
       const slope60 = ((e60 - e60Prev15) / c) * 10_000;
       const ret240 = ((c / this.bars[idx - 240]!.c) - 1) * 10_000;
       const ret480Ok = idx < 480 || ((c / this.bars[idx - 480]!.c) - 1) * 10_000 >= 40;
-      if (!(e60 > e240 && sepBps >= 30 && slope240 >= 3.0 && slope60 >= 1.5 && c > e60 && ret240 >= 115 && ret480Ok && er60 >= 0.27 && er120 >= 0.19 && er240 >= 0.16 && z60 <= 2.0)) return null;
+      if (!(e60 > e240 && sepBps >= 24 && slope240 >= 2.5 && slope60 >= 1.5 && c > e60 && ret240 >= 90 && ret480Ok && er60 >= 0.27 && er120 >= 0.15 && er240 >= 0.12 && z60 <= 2.0)) return null;
     } else if (idx >= 120 && e60 !== null && e60Prev15 !== null) {
       const ret120 = ((c / this.bars[idx - 120]!.c) - 1) * 10_000;
       const sepEarly60 = ((e15 - e60) / c) * 10_000;
@@ -370,7 +370,7 @@ class BotEngine {
       const ret60 = ((c / this.bars[idx - 60]!.c) - 1) * 10_000;
       const sepEarly45 = ((e15 - e45) / c) * 10_000;
       const slope30 = ((e30 - e30Prev10) / c) * 10_000;
-      if (!(e15 > e45 && sepEarly45 >= 18 && slope30 >= 2.5 && ret60 >= 55 && er30 >= 0.32 && er60 >= 0.36 && z60 <= 2.1)) return null;
+      if (!(e15 > e45 && sepEarly45 >= 18 && slope30 >= 2.5 && ret60 >= 70 && er30 >= 0.34 && er60 >= 0.38 && z60 <= 2.1)) return null;
     } else if (e30Prev5 !== null) {
       const sep30 = ((e15 - e30) / c) * 10_000;
       const slope30 = ((e30 - e30Prev5) / c) * 10_000;
@@ -605,6 +605,7 @@ class BotEngine {
           const atrBps = this.atrBpsHist[idx]!;
           const coreTrailBps = Math.min(265, Math.max(205, 28.0 * atrBps));
           tr.stopPrice = Math.max(
+            tr.stopPrice,
             tr.entryPrice * (1 + 5 / 10_000),
             tr.highestClose * (1 - coreTrailBps / 10_000)
           );
@@ -656,6 +657,7 @@ class BotEngine {
           tr.coreRunnerActive = true;
           tr.tranche2Pending = false;
           tr.stopPrice = Math.max(
+            tr.stopPrice,
             tr.entryPrice * (1 + 5 / 10_000),
             tr.highestClose * (1 - coreTrailBps / 10_000)
           );
@@ -702,7 +704,7 @@ class BotEngine {
               ? (e60 < e240 * 0.995 || c < e240 * 0.978)
               : (e45 !== null && e15 !== null && (e15 < e45 * 0.994 || c < e45 * 0.978)))
           : (e240 !== null && e60 !== null
-              ? (e60 < e240 * 0.999 || c < e240 * 0.989)
+              ? (e60 < e240 * 0.9965 || c < e240 * 0.986)
               : (e45 !== null && e15 !== null
                 ? (e15 < e45 * 0.9985 || c < e45 * 0.988)
                 : (e30 !== null && e15 !== null && (e15 < e30 * 0.998 || c < e30 * 0.988))));
