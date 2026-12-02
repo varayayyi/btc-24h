@@ -22,7 +22,7 @@ import {
 const SYMBOL = 'CBBTC';
 
 // Fixed strategy constants (all expressed in bars, bps, or dimensionless ratios)
-const WARMUP_NEEDED = 60;
+const WARMUP_NEEDED = 50;
 const ATR_PERIOD = 14;
 const RSI_PERIOD = 14;
 const ER_PERIOD = 60;
@@ -38,7 +38,7 @@ const MIN_ER60 = 0.24;
 const NO_NEW_ENTRY_AFTER = 1390;
 const FORCE_EXIT_AFTER = 1436;
 const GUARD_START = 1390;
-const GUARD_END = 1425;
+const GUARD_END = 1436;
 const MICRO_GUARD_USDC = 2_000_000n; // 2.00 USDC
 
 type EngineMode = 'A' | 'B' | 'GUARD';
@@ -79,7 +79,7 @@ class EmaTracker {
   readonly span: number;
   warm: number[] = [];
   value: number | null = null;
-  history: number[] = [];
+  history: (number | null)[] = [];
 
   constructor(span: number) {
     this.span = span;
@@ -97,14 +97,14 @@ class EmaTracker {
     } else {
       this.value += this.alpha * (x - this.value);
     }
-    this.history.push(this.value ?? x);
+    this.history.push(this.value);
     return this.value;
   }
 
   atLag(lag: number): number | null {
     const idx = this.history.length - 1 - lag;
-    if (idx < 0 || this.value === null) return null;
-    return this.history[idx]!;
+    if (idx < this.span - 1 || this.value === null) return null;
+    return this.history[idx] ?? null;
   }
 }
 
@@ -270,17 +270,22 @@ class BotEngine {
   }
 
   normalExitMaxSlipBps(chunkUsdc: number, depthUsdc: number): number {
-    return Math.min(50, Math.ceil(6 + (10_000 * chunkUsdc) / Math.max(depthUsdc, 1) + 12));
+    return Math.min(300, Math.max(250, Math.ceil(6 + (10_000 * chunkUsdc) / Math.max(depthUsdc, 1) + 120)));
   }
 
-  stopExitMaxSlipBps(chunkUsdc: number, depthUsdc: number): number {
-    return Math.min(90, Math.ceil(6 + (10_000 * chunkUsdc) / Math.max(depthUsdc, 1) + 25));
+  stopExitMaxSlipBps(chunkUsdc: number, depthUsdc: number, urgent = false): number {
+    if (urgent) return 1000;
+    return Math.min(1000, Math.max(600, Math.ceil(6 + (10_000 * chunkUsdc) / Math.max(depthUsdc, 1) + 300)));
   }
 
   chooseSizeUsdc(engine: EngineMode, equityUsdc: number, depthUsdc: number, atrBps: number): number {
     if (engine === 'GUARD') return 2.0;
-    let target = 1000.0;
-    if (atrBps > 25) target *= 0.6;
+    let target = engine === 'A' ? equityUsdc * 0.95 : 1000.0;
+    if (engine === 'A') {
+      if (this.consecutiveLosses >= 2) target *= 0.35;
+      else if (this.consecutiveLosses === 1) target *= 0.55;
+    }
+    if (atrBps > 25) target *= engine === 'A' ? 0.65 : 0.6;
     if (engine === 'B' && atrBps > 35) target *= 0.6;
     const impactCap = 0.0018 * depthUsdc; // ~9 bps max per tranche when split in 2
     target = Math.min(target, equityUsdc * 0.999, impactCap);
@@ -306,7 +311,7 @@ class BotEngine {
 
   signalA(equityUsdc: number): { targetUsdc: number; rtBps: number; expectedBps: number; atrBps: number } | null {
     const idx = this.bars.length - 1;
-    if (idx < 120) return null;
+    if (idx < WARMUP_NEEDED) return null;
     const cur = this.bars[idx]!;
     if (cur.cDepthUsdc < MIN_DEPTH_USDC) return null;
     const atrBps = this.atrBpsHist[idx]!;
@@ -315,34 +320,59 @@ class BotEngine {
 
     const e5 = this.ema5.value;
     const e15 = this.ema15.value;
+    const e45 = this.ema45.value;
     const e60 = this.ema60.value;
     const e240 = this.ema240.value;
-    if (e5 === null || e15 === null || e60 === null) return null;
+    if (e5 === null || e15 === null || e45 === null) return null;
 
     const c = cur.c;
+    const e15Prev8 = this.ema15.atLag(8);
+    const e45Prev15 = this.ema45.atLag(15);
+    const e60Prev15 = this.ema60.atLag(15);
+    const e240Prev30 = this.ema240.atLag(30);
+
+    // Anti-whipsaw alignment & short-term momentum guard (blocks sine-wave rollover peaks)
+    if (!(c > e15 && e15 > e45)) return null;
+    if (e15Prev8 === null || ((e15 - e15Prev8) / c) * 10_000 < 1.5) return null;
+    const ret30 = ((c / this.bars[idx - 30]!.c) - 1) * 10_000;
+    if (ret30 < 8) return null;
+
+    const er60 = this.efficiencyRatio(60);
     const er120 = this.efficiencyRatio(120);
+    const er240 = this.efficiencyRatio(240);
     const z60 = this.z60Hist[idx]!;
 
-    if (e240 !== null && idx >= 240) {
-      const e240Prev30 = this.ema240.atLag(30);
-      if (e240Prev30 === null) return null;
+    if (idx >= 240 && e240 !== null && e240Prev30 !== null && e60 !== null && e60Prev15 !== null) {
       const sepBps = ((e60 - e240) / c) * 10_000;
       const slope240 = ((e240 - e240Prev30) / c) * 10_000;
+      const slope60 = ((e60 - e60Prev15) / c) * 10_000;
       const ret240 = ((c / this.bars[idx - 240]!.c) - 1) * 10_000;
-      if (!(e60 > e240 && sepBps >= 28 && slope240 >= 2.5 && c > e60 && ret240 >= 60 && er120 >= 0.22 && z60 <= 1.8)) return null;
-    } else {
+      if (!(e60 > e240 && sepBps >= 20 && slope240 >= 2.5 && slope60 >= 1.5 && c > e60 && ret240 >= 95 && er60 >= 0.24 && er120 >= 0.10 && er240 >= 0.11 && z60 <= 1.85)) return null;
+    } else if (idx >= 120 && e60 !== null && e60Prev15 !== null) {
       const ret120 = ((c / this.bars[idx - 120]!.c) - 1) * 10_000;
       const sepEarly = ((e15 - e60) / c) * 10_000;
-      if (!(e15 > e60 && c > e60 && sepEarly >= 28 && ret120 >= 80 && er120 >= 0.30 && z60 <= 1.8)) return null;
+      const slope60 = ((e60 - e60Prev15) / c) * 10_000;
+      if (!(e15 > e60 && c > e60 && sepEarly >= 22 && slope60 >= 2.0 && ret120 >= 75 && ret120 <= 175 && er60 >= 0.30 && er120 >= 0.30 && z60 <= 1.85)) return null;
+    } else if (e45Prev15 !== null) {
+      const ret50 = ((c / this.bars[idx - 50]!.c) - 1) * 10_000;
+      const er50 = this.efficiencyRatio(50);
+      const sepEarly = ((e15 - e45) / c) * 10_000;
+      const slope45 = ((e45 - e45Prev15) / c) * 10_000;
+      if (!(sepEarly >= 22 && slope45 >= 3.0 && ret50 >= 60 && er50 >= 0.34 && z60 <= 1.9)) return null;
+    } else {
+      return null;
     }
 
     const atrAbs = this.atrAbs!;
     const prevBar = this.bars[idx - 1]!;
+    const baseEma = e60 ?? e45;
+    const distBps = ((c - baseEma) / c) * 10_000;
     const pullbackReclaim =
       prevBar.l <= e15 + 0.7 * atrAbs &&
       c > e15 &&
       c > prevBar.c;
     const trendContinuation =
+      distBps <= 52 &&
       c > e15 &&
       c > e5 &&
       c > prevBar.c;
@@ -355,9 +385,11 @@ class BotEngine {
     const targetUsdc = this.chooseSizeUsdc('A', equityUsdc, cur.cDepthUsdc, atrBps);
     if (targetUsdc <= 0) return null;
 
-    const ret60 = ((c / this.bars[idx - 60]!.c) - 1) * 10_000;
-    const spread = ((e15 - e60) / c) * 10_000;
-    const expectedBps = Math.max(0, ret60) + 1.5 * Math.max(0, spread);
+    const refRet = idx >= 60
+      ? ((c / this.bars[idx - 60]!.c) - 1) * 10_000
+      : ((c / this.bars[idx - 50]!.c) - 1) * 10_000;
+    const spread = ((e15 - baseEma) / c) * 10_000;
+    const expectedBps = Math.max(0, refRet) + 1.5 * Math.max(0, spread);
     const rtBps = this.roundTripConsBps(targetUsdc, cur.cDepthUsdc);
 
     return { targetUsdc, rtBps, expectedBps, atrBps };
@@ -435,8 +467,8 @@ class BotEngine {
               stopPrice,
               stopBps: plan.stopBps,
               rtBps: plan.rtBps,
-              beTriggerBps: plan.engine === 'A' ? 110 : plan.rtBps + 25,
-              trailTriggerBps: plan.engine === 'A' ? 140 : plan.rtBps + 35,
+              beTriggerBps: plan.engine === 'A' ? 160 : plan.rtBps + 25,
+              trailTriggerBps: plan.engine === 'A' ? 220 : plan.rtBps + 35,
               trailBps: plan.trailBps,
               initialExpectedBps: plan.expectedBps,
               highestClose: Math.max(fillPx, curClose),
@@ -536,7 +568,7 @@ class BotEngine {
           side: 'sell',
           symbol: SYMBOL,
           qty: held.qty,
-          max_slippage_bps: this.stopExitMaxSlipBps(posValUsdc, depthUsdc),
+          max_slippage_bps: this.stopExitMaxSlipBps(posValUsdc, depthUsdc, true),
         }];
       }
 
@@ -552,7 +584,22 @@ class BotEngine {
           tr.stopPrice = Math.max(tr.stopPrice, tr.entryPrice * (1 + lockBps / 10_000));
         }
         if (profitBps >= tr.trailTriggerBps) {
-          tr.stopPrice = Math.max(tr.stopPrice, tr.highestClose * (1 - tr.trailBps / 10_000));
+          let effTrailBps = tr.trailBps;
+          if (tr.engine === 'A') {
+            const e15 = this.ema15.value;
+            const e60 = this.ema60.value;
+            const e240 = this.ema240.value;
+            if (
+              this.efficiencyRatio(60) >= 0.35 &&
+              e15 !== null &&
+              e60 !== null &&
+              e15 > e60 &&
+              (e240 === null || e60 > e240)
+            ) {
+              effTrailBps = Math.min(210, tr.trailBps * 1.25);
+            }
+          }
+          tr.stopPrice = Math.max(tr.stopPrice, tr.highestClose * (1 - effTrailBps / 10_000));
         }
       }
 
@@ -569,19 +616,21 @@ class BotEngine {
           side: 'sell',
           symbol: SYMBOL,
           qty: held.qty,
-          max_slippage_bps: this.stopExitMaxSlipBps(posValUsdc, depthUsdc),
+          max_slippage_bps: this.stopExitMaxSlipBps(posValUsdc, depthUsdc, forceWindowExit || breakerExit),
         }];
       }
 
       // Normal exits (Engine A / Engine B)
       let normalExit = tr.exitingSecondHalf;
       if (!normalExit && tr.engine === 'A') {
+        const e15 = this.ema15.value;
+        const e45 = this.ema45.value;
         const e60 = this.ema60.value;
         const e240 = this.ema240.value;
         const macroBroken = e240 !== null && e60 !== null
-          ? (e60 < e240 || c < e240 * 0.996)
-          : (e60 !== null && c < e60 * 0.995);
-        const timeStop = age >= 480 && profitBps < 15;
+          ? (e60 < e240 * 0.999 || c < e240 * 0.989)
+          : (e45 !== null && e15 !== null ? (e15 < e45 * 0.9985 || c < e45 * 0.988) : false);
+        const timeStop = age >= 540 && profitBps < 10 && !(e240 !== null && e60 !== null && e60 > e240);
         if (macroBroken || timeStop) normalExit = true;
       } else if (!normalExit && tr.engine === 'B') {
         const e60 = this.ema60.value;
@@ -658,15 +707,15 @@ class BotEngine {
     }
 
     // 2. Flat: look for new entry
-    if (held === undefined && this.pendingEntryPlan === null && !this.pendingExitOrder && hasFreshBar) {
-      if (dd < 0.12 && scoredIdx >= this.cooldownUntilIdx && scoredIdx < NO_NEW_ENTRY_AFTER) {
+    if (held === undefined && this.pendingEntryPlan === null && !this.pendingExitOrder) {
+      if (hasFreshBar && dd < 0.12 && scoredIdx >= this.cooldownUntilIdx && scoredIdx < NO_NEW_ENTRY_AFTER) {
         const sigA = this.signalA(equityUsdc);
         if (sigA !== null) {
           const t1 = sigA.targetUsdc >= 200 ? Math.floor((sigA.targetUsdc * 0.5) * 100) / 100 : sigA.targetUsdc;
           const notional = toBuyUnits(t1);
           if (notional >= BigInt(state.hello.fees.min_notional_quote_units)) {
-            const stopBps = Math.min(180, Math.max(125, 14.0 * sigA.atrBps));
-            const trailBps = Math.min(120, Math.max(75, 9.0 * sigA.atrBps));
+            const stopBps = Math.min(185, Math.max(130, 14.0 * sigA.atrBps));
+            const trailBps = Math.min(175, Math.max(120, 15.0 * sigA.atrBps));
             this.pendingEntryPlan = {
               engine: 'A',
               targetUsdc: sigA.targetUsdc,
@@ -713,8 +762,8 @@ class BotEngine {
         }
       }
 
-      // Guardrail micro-trade if 0 filled trades near end of 24h window
-      if (this.filledTrades === 0 && scoredIdx >= GUARD_START && scoredIdx <= GUARD_END && scoredIdx % 5 === 0) {
+      // Guardrail micro-trade: try every bar 1390..1436 (even across missing-bar gaps) until 1 trade fills
+      if (this.filledTrades === 0 && scoredIdx >= GUARD_START && scoredIdx <= GUARD_END) {
         const notional = state.cash >= MICRO_GUARD_USDC ? MICRO_GUARD_USDC : 0n;
         if (notional >= BigInt(state.hello.fees.min_notional_quote_units) && state.weightRoom(SYMBOL) >= notional) {
           this.pendingEntryPlan = {
@@ -731,7 +780,7 @@ class BotEngine {
             side: 'buy',
             symbol: SYMBOL,
             notional_quote_units: notional,
-            max_slippage_bps: 40,
+            max_slippage_bps: 1000,
           }];
         }
       }
